@@ -775,7 +775,7 @@ where
         runtime(
             command,
             format!(
-                "executable path {} is not valid UTF-8, so it cannot be written into a unit",
+                "executable path {} is not an absolute UTF-8 path without control characters, so it cannot be written into a unit",
                 executable.display()
             ),
         )
@@ -787,9 +787,116 @@ where
     let layout = FsLayout::system(ctx.prefix.clone());
     let unit_path = layout.systemd_unit_dir.join(UNIT_FILENAME);
     if let Some(parent) = unit_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| runtime(command, error))?;
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(runtime(
+                    command,
+                    format!(
+                        "refusing to write telemetry unit through symlink {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(runtime(
+                    command,
+                    format!(
+                        "telemetry unit directory {} is not a directory",
+                        parent.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent).map_err(|error| runtime(command, error))?;
+            }
+            Err(error) => return Err(runtime(command, error)),
+        }
+        if fs::symlink_metadata(parent)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(runtime(
+                command,
+                format!(
+                    "refusing to write telemetry unit through symlink {}",
+                    parent.display()
+                ),
+            ));
+        }
     }
-    fs::write(&unit_path, unit_content).map_err(|error| runtime(command, error))
+    match fs::symlink_metadata(&unit_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(runtime(
+                command,
+                format!("refusing to overwrite symlink {}", unit_path.display()),
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(runtime(
+                command,
+                format!(
+                    "telemetry unit path {} is not a regular file",
+                    unit_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(runtime(command, error)),
+    }
+    write_unit_file_atomic(&unit_path, &unit_content).map_err(|error| runtime(command, error))
+}
+
+fn write_unit_file_atomic(unit_path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = unit_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unit path has no parent directory",
+        )
+    })?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{UNIT_FILENAME}.{pid}.{nanos}.{seq}.tmp"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NOFOLLOW);
+        }
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let write_result = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all());
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&tmp, unit_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not reserve a temporary telemetry unit file",
+    ))
 }
 
 /// Quotes a path for a systemd `Exec*=` command line.
@@ -802,7 +909,13 @@ where
 /// systemd look for a literal `$$` directory. Returns `None` when the path is
 /// not valid UTF-8, which cannot be represented in a unit file.
 fn systemd_exec_path(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
     let raw = path.to_str()?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
     let mut quoted = String::with_capacity(raw.len() + 2);
     quoted.push('"');
     for character in raw.chars() {
@@ -1694,6 +1807,59 @@ mod tests {
             rendered.contains(&format!("ExecStart=\"{}\" upload --loop", worker.display())),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn unit_file_rejects_relative_and_control_character_executables() {
+        assert!(systemd_exec_path(Path::new("bin/anolisa")).is_none());
+        assert!(systemd_exec_path(Path::new("/usr/bin/anolisa\nExecStartPre=/bin/sh")).is_none());
+        assert!(systemd_exec_path(Path::new("/usr/bin/anolisa\rExecStartPre=/bin/sh")).is_none());
+        assert!(systemd_exec_path(Path::new("/usr/bin/ano\0lisa")).is_none());
+        assert!(systemd_exec_path(Path::new("/usr/bin/anolisa")).is_some());
+
+        let sandbox = TestSandbox::new();
+        let ctx = sandbox.context(InstallMode::System);
+        let err = write_unit_file("telemetry prepare", &ctx, || {
+            Ok(PathBuf::from("/usr/bin/anolisa\nExecStartPre=/bin/sh"))
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "EXECUTION_FAILED");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit_file_rejects_symlink_target_and_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TestSandbox::new();
+        let ctx = sandbox.context(InstallMode::System);
+        let unit_dir = ctx.layout().systemd_unit_dir.clone();
+        fs::create_dir_all(&unit_dir).unwrap();
+        let victim = sandbox.root().join("victim.txt");
+        fs::write(&victim, "do not touch").unwrap();
+        symlink(&victim, unit_dir.join(UNIT_FILENAME)).unwrap();
+        assert!(
+            write_unit_file("telemetry prepare", &ctx, || {
+                Ok(PathBuf::from("/usr/bin/anolisa"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do not touch");
+
+        let sandbox = TestSandbox::new();
+        let ctx = sandbox.context(InstallMode::System);
+        let unit_dir = ctx.layout().systemd_unit_dir.clone();
+        fs::create_dir_all(unit_dir.parent().unwrap()).unwrap();
+        let victim_dir = sandbox.root().join("victim-dir");
+        fs::create_dir_all(&victim_dir).unwrap();
+        symlink(&victim_dir, &unit_dir).unwrap();
+        assert!(
+            write_unit_file("telemetry prepare", &ctx, || {
+                Ok(PathBuf::from("/usr/bin/anolisa"))
+            })
+            .is_err()
+        );
+        assert!(!victim_dir.join(UNIT_FILENAME).exists());
     }
 
     #[test]
